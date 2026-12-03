@@ -1,13 +1,10 @@
-# run.py
-from app import create_app, db # Impor create_app, bukan app langsung
+"""Development entry point; also registers the human live-chat feature."""
+from app import create_app, db
+from live_chat import register_live_chat
 
-# Buat instance aplikasi
+
 app = create_app()
+register_live_chat(app, db)
 
-if __name__ == '__main__':
-    with app.app_context():
-        # Ini akan membuat tabel database jika belum ada
-        db.create_all()
-        print("Database tables created successfully.") # Tambahkan pesan konfirmasi (opsional)
-    
-    app.run(debug=True)
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
