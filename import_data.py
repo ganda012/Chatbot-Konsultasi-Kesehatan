@@ -1,97 +1,116 @@
-# import_data.py
 import json
 from pathlib import Path
 
 from app import QnA, create_app, db
 
 
-DATA_FILE = Path(__file__).resolve().with_name("data.json")
+BASE_DIR = Path(__file__).resolve().parent
+DATA_FILES = (BASE_DIR / "data.json", BASE_DIR / "data_tambahan.json")
 
 
 def format_response(value):
-    """Ubah respons berupa teks/objek JSON menjadi teks yang mudah dibaca."""
+    """Convert text, arrays, and structured response objects into readable text."""
+    if value is None:
+        return ""
     if isinstance(value, str):
         return value.strip()
     if isinstance(value, list):
         return "\n".join(
-            f"- {format_response(item)}" for item in value if item is not None
-        ).strip()
+            f"• {format_response(item)}"
+            for item in value
+            if format_response(item)
+        )
     if isinstance(value, dict):
-        lines = []
+        sections = []
         for key, item in value.items():
-            if item is None:
-                continue
-            label = str(key).replace("_", " ").capitalize()
-            formatted_item = format_response(item)
-            if formatted_item:
-                lines.append(f"{label}: {formatted_item}")
-        return "\n\n".join(lines)
+            rendered = format_response(item)
+            if rendered:
+                title = str(key).replace("_", " ").capitalize()
+                sections.append(f"{title}:\n{rendered}")
+        return "\n\n".join(sections)
     return str(value)
 
 
-def iter_qna(data):
-    """Hasilkan pasangan pertanyaan-jawaban dari format lama atau format intents."""
+def read_records(path):
+    """Return (question, response-options) pairs from supported JSON formats."""
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        if path.name == "data_tambahan.json":
+            return []
+        raise
+
+    records = []
     if isinstance(data, list):
-        # Format sederhana: [{"question": "...", "answer": "..."}]
+        # Legacy format: [{"question": "...", "answer": "..."}]
         for item in data:
-            if isinstance(item, dict):
-                yield item.get("question"), item.get("answer")
-        return
+            if not isinstance(item, dict):
+                continue
+            question = item.get("question")
+            answer = item.get("answer")
+            if question and answer:
+                options = answer if isinstance(answer, list) else [answer]
+                records.append((question, options))
+        return records
 
     if not isinstance(data, dict) or not isinstance(data.get("intents"), list):
-        raise ValueError("Format data.json harus berupa daftar Q&A atau objek berisi 'intents'.")
+        raise ValueError(f"Format file {path.name} tidak dikenali.")
 
     for intent in data["intents"]:
         if not isinstance(intent, dict):
             continue
         patterns = intent.get("patterns", [])
         responses = intent.get("responses", [])
-        if not isinstance(patterns, list) or not isinstance(responses, list) or not responses:
+        if not isinstance(patterns, list) or not isinstance(responses, list):
             continue
-
-        # Kaitkan setiap pola dengan respons pertama yang tersedia untuk intent ini.
-        answer = format_response(responses[0])
+        options = [format_response(response) for response in responses]
+        options = [option for option in options if option]
+        if not options:
+            continue
         for question in patterns:
-            yield question, answer
+            if isinstance(question, str) and question.strip():
+                records.append((question.strip(), options))
+    return records
 
 
 def import_qna_from_json():
-    """Impor pola pertanyaan dan respons dari data.json ke database."""
     app = create_app()
+    records = []
 
-    try:
-        with DATA_FILE.open("r", encoding="utf-8") as file:
-            data = json.load(file)
-    except FileNotFoundError:
-        print(f"❌ File tidak ditemukan: {DATA_FILE}")
-        return 1
-    except json.JSONDecodeError as error:
-        print(f"❌ JSON tidak valid pada baris {error.lineno}, kolom {error.colno}: {error.msg}")
-        return 1
+    for path in DATA_FILES:
+        try:
+            records.extend(read_records(path))
+        except FileNotFoundError:
+            print(f"❌ File wajib tidak ditemukan: {path}")
+            return 1
+        except (json.JSONDecodeError, ValueError) as error:
+            print(f"❌ Gagal membaca {path.name}: {error}")
+            return 1
 
-    added_count = 0
-    updated_count = 0
-    skipped_count = 0
-
+    added_count = updated_count = skipped_count = 0
     with app.app_context():
         try:
-            for question, answer in iter_qna(data):
-                if not isinstance(question, str) or not question.strip() or not answer:
+            for question, responses in records:
+                if not isinstance(question, str) or not question.strip():
+                    skipped_count += 1
+                    continue
+
+                options = [format_response(answer) for answer in responses]
+                options = [answer for answer in options if answer]
+                if not options:
                     skipped_count += 1
                     continue
 
                 question = question.strip()
-                answer = format_response(answer)
-                if not answer:
-                    skipped_count += 1
-                    continue
-
-                existing_qna = QnA.query.filter_by(question=question).first()
-                if existing_qna:
-                    existing_qna.answer = answer
+                # Store all variants as JSON; app.py selects one for each reply.
+                answer_json = json.dumps(options, ensure_ascii=False)
+                existing = QnA.query.filter_by(question=question).first()
+                if existing:
+                    existing.answer = answer_json
                     updated_count += 1
                 else:
-                    db.session.add(QnA(question=question, answer=answer))
+                    db.session.add(QnA(question=question, answer=answer_json))
                     added_count += 1
 
             db.session.commit()
