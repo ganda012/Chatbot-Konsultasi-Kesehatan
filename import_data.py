@@ -1,74 +1,111 @@
 # import_data.py
 import json
-from app import create_app, db
-from app.models_db import QnA
+from pathlib import Path
+
+from app import QnA, create_app, db
+
+
+DATA_FILE = Path(__file__).resolve().with_name("data.json")
+
+
+def format_response(value):
+    """Ubah respons berupa teks/objek JSON menjadi teks yang mudah dibaca."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "\n".join(
+            f"- {format_response(item)}" for item in value if item is not None
+        ).strip()
+    if isinstance(value, dict):
+        lines = []
+        for key, item in value.items():
+            if item is None:
+                continue
+            label = str(key).replace("_", " ").capitalize()
+            formatted_item = format_response(item)
+            if formatted_item:
+                lines.append(f"{label}: {formatted_item}")
+        return "\n\n".join(lines)
+    return str(value)
+
+
+def iter_qna(data):
+    """Hasilkan pasangan pertanyaan-jawaban dari format lama atau format intents."""
+    if isinstance(data, list):
+        # Format sederhana: [{"question": "...", "answer": "..."}]
+        for item in data:
+            if isinstance(item, dict):
+                yield item.get("question"), item.get("answer")
+        return
+
+    if not isinstance(data, dict) or not isinstance(data.get("intents"), list):
+        raise ValueError("Format data.json harus berupa daftar Q&A atau objek berisi 'intents'.")
+
+    for intent in data["intents"]:
+        if not isinstance(intent, dict):
+            continue
+        patterns = intent.get("patterns", [])
+        responses = intent.get("responses", [])
+        if not isinstance(patterns, list) or not isinstance(responses, list) or not responses:
+            continue
+
+        # Kaitkan setiap pola dengan respons pertama yang tersedia untuk intent ini.
+        answer = format_response(responses[0])
+        for question in patterns:
+            yield question, answer
+
 
 def import_qna_from_json():
-    """
-    Mengimpor data Q&A dari file data.json ke dalam database.
-    Jika pertanyaan sudah ada, jawabannya akan diperbarui.
-    """
+    """Impor pola pertanyaan dan respons dari data.json ke database."""
     app = create_app()
-    
-    # Path ke file data.json Anda
-    json_file_path = 'data.json'
+
+    try:
+        with DATA_FILE.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        print(f"❌ File tidak ditemukan: {DATA_FILE}")
+        return 1
+    except json.JSONDecodeError as error:
+        print(f"❌ JSON tidak valid pada baris {error.lineno}, kolom {error.colno}: {error.msg}")
+        return 1
+
+    added_count = 0
+    updated_count = 0
+    skipped_count = 0
 
     with app.app_context():
-        # --- 1. Cek dan Baca File JSON ---
         try:
-            with open(json_file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            print(f"✅ File '{json_file_path}' berhasil dibaca.")
-        except FileNotFoundError:
-            print(f"❌ Error: File '{json_file_path}' tidak ditemukan.")
-            print("   Pastikan file ini ada di folder yang sama dengan 'run.py'.")
-            return
-        except json.JSONDecodeError:
-            print(f"❌ Error: File '{json_file_path}' tidak berformat JSON yang valid.")
-            return
+            for question, answer in iter_qna(data):
+                if not isinstance(question, str) or not question.strip() or not answer:
+                    skipped_count += 1
+                    continue
 
-        # --- 2. Proses Setiap Data ---
-        added_count = 0
-        updated_count = 0
-        skipped_count = 0
+                question = question.strip()
+                answer = format_response(answer)
+                if not answer:
+                    skipped_count += 1
+                    continue
 
-        for item in data:
-            question = item.get('question')
-            answer = item.get('answer')
+                existing_qna = QnA.query.filter_by(question=question).first()
+                if existing_qna:
+                    existing_qna.answer = answer
+                    updated_count += 1
+                else:
+                    db.session.add(QnA(question=question, answer=answer))
+                    added_count += 1
 
-            # Lewati jika data tidak lengkap
-            if not question or not answer:
-                print(f"⚠️  Melewati item tidak valid: {item}")
-                skipped_count += 1
-                continue
-
-            # Cek apakah pertanyaan sudah ada di database
-            existing_qna = QnA.query.filter_by(question=question).first()
-            
-            if existing_qna:
-                # Jika sudah ada, update jawabannya
-                existing_qna.answer = answer
-                updated_count += 1
-            else:
-                # Jika belum ada, buat entri baru
-                new_qna = QnA(question=question, answer=answer)
-                db.session.add(new_qna)
-                added_count += 1
-        
-        # --- 3. Simpan Perubahan ke Database ---
-        try:
             db.session.commit()
-            print("\n-------------------------------------------------")
-            print("         ✅ Impor data dari JSON SELESAI!         ")
-            print("-------------------------------------------------")
-            print(f"📝 Data baru yang ditambahkan: {added_count}")
-            print(f"🔄 Data yang diperbarui     : {updated_count}")
-            print(f"⚠️  Data yang dilewati       : {skipped_count}")
-            print("-------------------------------------------------")
-        except Exception as e:
-            # Jika terjadi error, batalkan semua perubahan
+        except Exception as error:
             db.session.rollback()
-            print(f"\n❌ Terjadi kesalahan saat menyimpan ke database: {e}")
+            print(f"❌ Gagal menyimpan data ke database: {error}")
+            return 1
 
-if __name__ == '__main__':
-    import_qna_from_json()
+    print("✅ Impor data selesai.")
+    print(f"📝 Pertanyaan baru: {added_count}")
+    print(f"🔄 Pertanyaan diperbarui: {updated_count}")
+    print(f"⚠️ Data dilewati: {skipped_count}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(import_qna_from_json())
